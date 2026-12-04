@@ -1,9 +1,10 @@
-# MPComm — Trabalho Final de Sistemas Distribuídos (Parte 1)
+# MPComm — Trabalho Final de Sistemas Distribuídos (Partes 1 e 2)
 
-Este repositório contém a implementação da **Parte 1** do trabalho final de Sistemas Distribuídos, evoluindo o código-base `MPComm`:
+Este repositório contém a implementação das **Partes 1 e 2** do trabalho final de Sistemas Distribuídos, evoluindo o código-base `MPComm`:
 
 - **Parte 1a:** Substituição de sockets TCP nas interações cliente-servidor por **RPC com gRPC**.
 - **Parte 1b:** Tratamento de **perda de mensagens** e garantia de **ordenação FIFO** na comunicação multicast entre peers, **mantendo o uso de sockets UDP**.
+- **Parte 2:** As mensagens ganham significado: os peers mantêm um **livro de ofertas replicado**. Um **multicast com ordem total** (relógios de Lamport) garante que todas as réplicas fechem os mesmos negócios. Detalhes na seção 4.
 
 ---
 
@@ -70,7 +71,61 @@ Os datagramas UDP são serializados em JSON com os tipos `READY`, `READY_ACK`, `
 
 ---
 
-## 4. Como Executar
+## 4. Parte 2 — Aplicação: Livro de Ofertas Replicado
+
+Na Parte 2 as mensagens ganham significado. Cada peer é uma **corretora** que mantém uma **réplica do livro de ofertas** de um ativo (o motor de casamento de uma bolsa). Cada mensagem `DATA` multicast carrega uma **ordem** de um cliente da corretora. Todas as réplicas precisam fechar **exatamente os mesmos negócios**, porque é a partir deles que dinheiro e ações mudam de dono.
+
+### Comandos (`orderbook.py`)
+
+| Comando | Efeito |
+| :--- | :--- |
+| `COMPRA id usuario qtd preco` / `VENDA ...` | Ordem limitada: casa com o lado oposto se o preço cruzar; o restante fica no livro |
+| `COMPRA_MERCADO id usuario qtd` / `VENDA_MERCADO ...` | Executa contra os melhores preços disponíveis; o restante é descartado |
+| `CANCELA id` | Remove do livro uma ordem do próprio usuário; falha se ela já tiver sido executada |
+
+O casamento segue a **prioridade preço-tempo**: primeiro o melhor preço e, em caso de empate, **a ordem que chegou antes**. O negócio é fechado pelo preço da ordem que já estava no livro. Os preços são inteiros em centavos.
+
+### Por que a ordem das mensagens é crítica
+
+O livro começa com `VENDA v1 carlos 100 @ 25,00`:
+
+1. **Compras concorrentes:** `ana 100 @ 25,00` (peer 0) e `bia 100 @ 25,10` (peer 1). Na ordem ana → bia, quem compra é a **Ana**. Na ordem bia → ana, quem compra é a **Bia**.
+2. **Cancelamento contra execução:** `CANCELA v1` (peer 2) e a compra da Ana. Se o cancelamento chega antes, não há negócio. Se chega depois, o negócio fecha e o cancelamento falha.
+3. **Execução parcial em cascata:** com o livro `ana 50 @ 25` e `bia 50 @ 24`, chega `VENDA_MERCADO davi 80` ao mesmo tempo que o cancelamento da Ana. Conforme a ordem, Davi vende 50 a 25 e 30 a 24, ou vende apenas 50 a 24.
+
+A ordenação **FIFO não resolve** esses casos, porque os comandos vêm de **remetentes diferentes**. Os três exemplos estão em `test_orderbook.py`.
+
+### Multicast com ordem total (relógios de Lamport)
+
+A ordem total foi implementada **sobre** a camada confiável e FIFO da Parte 1b, que já elimina perdas, duplicatas e inversões por remetente:
+
+1. Todo pacote do fluxo de um remetente (`DATA`, `TS_ACK`, `DONE`) recebe um timestamp de Lamport `ts`. No envio, `clock += 1`. Na entrega FIFO, `clock = max(clock, ts) + 1`.
+2. Um `DATA` entregue em ordem FIFO não é aplicado imediatamente. Ele entra numa **fila de prioridade** ordenada por `(ts, remetente)`.
+3. Ao receber um `DATA` de outro peer, o receptor faz multicast de um `TS_ACK` com o seu relógio. O `TS_ACK` também é protegido por `ACK` e retransmissão.
+4. A cabeça da fila só é **aplicada ao livro** quando já chegou de **todos** os peers uma mensagem com `(ts, remetente)` maior, ou o `DONE` daquele peer. Como os canais são FIFO, nenhuma mensagem com timestamp menor pode chegar depois. Assim, todas as réplicas aplicam os comandos na mesma sequência.
+
+O modo `fifo` aplica cada ordem assim que ela é entregue na ordem FIFO do remetente, sem ordem total. Ele serve de contraprova.
+
+### Verificação da consistência
+
+Cada peer envia ao `ComparisonServer`, via gRPC (`PeerLog`):
+- a sequência de comandos aplicados;
+- a lista de negócios fechados;
+- o número de ordens que restaram no livro;
+- um **hash SHA-256** do estado (negócios + livro final).
+
+O servidor informa se as réplicas estão **CONSISTENTES** e, se não estiverem, mostra o primeiro negócio divergente. Resultado obtido com 3 peers, `--drop-rate 0.2 --max-delay-ms 200` e 15 ordens por peer:
+
+| Ordenação | Divergências na ordem global | Negócios por réplica | Estado final |
+| :--- | :--- | :--- | :--- |
+| `fifo` | 45 / 45 | 22, 24, 22 | **Divergente**: cada corretora registra negócios diferentes |
+| `total` | 0 / 45 | 15, 15, 15 | **Consistente**: hash idêntico nas três réplicas |
+
+O custo da ordem total é o tráfego extra de `TS_ACK`: são O(N²) mensagens por ordem enviada. Além disso, uma ordem só é aplicada depois de ouvir todos os peers.
+
+---
+
+## 5. Como Executar
 
 ### Pré-requisitos
 
@@ -109,4 +164,6 @@ python3 peerCommunicatorUDP.py --rpc-port 5702 --udp-port 6791 --drop-rate 0.2 -
 python3 comparisonServer.py --port 5678 --gm-addr IP_SERVIDOR:5680
 ```
 
-Digite o número de mensagens por peer para executar uma rodada e ver o relatório de perdas, duplicatas, ordenação FIFO e ordem global; digite `0` para encerrar os peers e o `GroupManager`.
+Digite o número de ordens por peer para executar uma rodada. Para escolher a ordenação, acrescente o modo: `20` ou `20 total` usam ordem total e `20 fifo` usa só FIFO. O padrão pode ser alterado com `--ordering`. O relatório mostra perdas, duplicatas, ordenação FIFO, ordem global e a consistência das réplicas do livro de ofertas. Digite `0` para encerrar os peers e o `GroupManager`.
+
+Os peers aceitam `--seed N` para gerar ordens reproduzíveis. Os testes do livro de ofertas rodam com `python3 -m unittest test_orderbook -v`.
