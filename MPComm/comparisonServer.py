@@ -7,6 +7,7 @@ import grpc
 import mpcomm_pb2 as pb
 import mpcomm_pb2_grpc as rpc
 from constMP import GROUPMNGR_ADDR, GROUPMNGR_PORT, SERVER_PORT
+from orderbook import fmt_price
 
 
 class ComparisonServicer(rpc.ComparisonServicer):
@@ -76,8 +77,45 @@ def verificar_resultados(logs, n_msgs):
     print(f"Divergencias ordem global  : {fora_ordem_global} / {n_peers * n_msgs}")
     print(
         f"Stats UDP -> retransmissoes={retx}, retidas_fifo={buf_fifo}, "
-        f"duplicatas_descartadas={dup_desc}\n"
+        f"duplicatas_descartadas={dup_desc}"
     )
+    verificar_replicas(logs, peer_ids)
+
+
+def fmt_trade(t):
+    return f"{t.buyer} compra {t.qty} de {t.seller} @ {fmt_price(t.price)} ({t.buy_id}/{t.sell_id})"
+
+
+def verificar_replicas(logs, peer_ids):
+    """Consistencia da aplicacao: todas as replicas do livro de ofertas devem ter
+    fechado exatamente os mesmos negocios e terminado com o mesmo livro."""
+    ref = logs[peer_ids[0]]
+    print(f"\n--- Livro de ofertas replicado (ordenacao: {ref.ordering}) ---")
+    for pid in peer_ids:
+        log = logs[pid]
+        print(
+            f"Peer {pid}: {len(log.trades):>3} negocios | {log.resting_orders:>3} ordens no livro | "
+            f"hash {log.state_hash[:16]}"
+        )
+
+    divergentes = [pid for pid in peer_ids if logs[pid].state_hash != ref.state_hash]
+    if not divergentes:
+        print("Replicas CONSISTENTES: mesmo estado em todas.")
+        for t in list(ref.trades)[:5]:
+            print(f"  {fmt_trade(t)}")
+        if len(ref.trades) > 5:
+            print(f"  ... (+{len(ref.trades) - 5} negocios)")
+        print()
+        return
+
+    print(f"Replicas DIVERGENTES: peers {divergentes} diferem do peer {peer_ids[0]}.")
+    for pid in divergentes:
+        a, b = list(ref.trades), list(logs[pid].trades)
+        i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+        print(f"  Primeiro negocio divergente (indice {i}):")
+        print(f"    peer {peer_ids[0]}: {fmt_trade(a[i]) if i < len(a) else '(nenhum)'}")
+        print(f"    peer {pid}: {fmt_trade(b[i]) if i < len(b) else '(nenhum)'}")
+    print()
 
 
 def listar_peers(gm_addr):
@@ -103,6 +141,9 @@ def main():
     parser = argparse.ArgumentParser(description="ComparisonServer (gRPC)")
     parser.add_argument("--port", type=int, default=SERVER_PORT)
     parser.add_argument("--gm-addr", default=f"{GROUPMNGR_ADDR}:{GROUPMNGR_PORT}")
+    parser.add_argument(
+        "--ordering", choices=("total", "fifo"), default="total", help="Ordenacao padrao das rodadas"
+    )
     args = parser.parse_args()
 
     servicer = ComparisonServicer()
@@ -115,7 +156,14 @@ def main():
     round_id = 0
     try:
         while True:
-            n_msgs = int(input("Numero de mensagens por peer (0 para encerrar): "))
+            entrada = input("Ordens por peer [total|fifo] (ex.: '20' ou '20 fifo'; 0 encerra): ").split()
+            if not entrada:
+                continue
+            n_msgs = int(entrada[0])
+            ordering = entrada[1].lower() if len(entrada) > 1 else args.ordering
+            if ordering not in ("total", "fifo"):
+                print("Ordenacao invalida: use 'total' ou 'fifo'.")
+                continue
             peers = listar_peers(args.gm_addr)
 
             if n_msgs == 0:
@@ -132,7 +180,9 @@ def main():
             for peer_id, peer in enumerate(peers):
                 with grpc.insecure_channel(f"{peer.ip}:{peer.rpc_port}") as ch:
                     resp = rpc.PeerControlStub(ch).StartRound(
-                        pb.StartRequest(round_id=round_id, peer_id=peer_id, num_msgs=n_msgs),
+                        pb.StartRequest(
+                            round_id=round_id, peer_id=peer_id, num_msgs=n_msgs, ordering=ordering
+                        ),
                         timeout=5,
                     )
                     print(f"Peer {peer_id} ({peer.ip}:{peer.rpc_port}): {resp.message}")

@@ -1,4 +1,5 @@
 import argparse
+import heapq
 import json
 import random
 import socket
@@ -20,10 +21,21 @@ from constMP import (
     SERVER_PORT,
     get_local_ip,
 )
+from orderbook import OrderBook, fmt_cmd
+
+# Tipos de pacote que trafegam no fluxo confiavel/FIFO de cada remetente (com seq, ACK e retransmissao)
+STREAM_TYPES = ("DATA", "TS_ACK", "DONE")
 
 
-class ReliableFifoPeer:
-    """Controle cliente-servidor via gRPC (Parte 1a) + Multicast UDP confiavel/FIFO (Parte 1b)."""
+class ReplicatedOrderBookPeer:
+    """Corretora que mantem uma replica do livro de ofertas.
+
+    Camadas:
+      - Controle cliente-servidor via gRPC (Parte 1a).
+      - Multicast UDP confiavel e FIFO por remetente (Parte 1b).
+      - Multicast com ordem TOTAL via relogios de Lamport (Parte 2), usado para aplicar
+        os comandos do livro de ofertas na mesma ordem em todas as replicas.
+    """
 
     def __init__(self, args):
         self.gm_addr = args.gm_addr
@@ -34,6 +46,8 @@ class ReliableFifoPeer:
         self.udp_port = args.udp_port
         self.drop_rate = args.drop_rate
         self.max_delay_ms = args.max_delay_ms
+        self.default_ordering = args.ordering
+        self.seed = args.seed
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -48,6 +62,7 @@ class ReliableFifoPeer:
         threading.Thread(target=self._recv_loop, daemon=True).start()
         threading.Thread(target=self._retransmit_loop, daemon=True).start()
 
+    # ------------------------------------------------------------------ transporte UDP
     def _send_udp(self, packet, addr):
         """Envia pacote UDP com perda e atraso simulados opcionais."""
         if self.drop_rate > 0 and random.random() < self.drop_rate:
@@ -93,6 +108,7 @@ class ReliableFifoPeer:
             for pkt, addr in to_resend:
                 self._send_udp(pkt, addr)
 
+    # ------------------------------------------------------------------ recepcao
     def _handle_packet(self, pkt):
         to_send = []
         ptype = pkt["type"]
@@ -102,7 +118,7 @@ class ReliableFifoPeer:
             r = self.round
             # Responde ACK para pacotes atrasados de rodadas anteriores (evita deadlock no DONE)
             if r is None or rid != r["round_id"]:
-                if rid in self.past_rounds and ptype in ("DATA", "DONE"):
+                if rid in self.past_rounds and ptype in STREAM_TYPES:
                     old_id, old_peers = self.past_rounds[rid]
                     sid = pkt["sender_id"]
                     ack = {
@@ -130,7 +146,7 @@ class ReliableFifoPeer:
                         del r["pending_acks"][seq]
                 if r["done_sent"] and not r["pending_acks"]:
                     r["all_acked"].set()
-            elif ptype in ("DATA", "DONE"):
+            elif ptype in STREAM_TYPES:
                 sid = pkt["sender_id"]
                 seq = pkt["seq"]
                 ack = {
@@ -155,31 +171,107 @@ class ReliableFifoPeer:
                     while r["expected_seq"][sid] in r["holdback"][sid]:
                         cur = r["holdback"][sid].pop(r["expected_seq"][sid])
                         r["expected_seq"][sid] += 1
-                        if cur["type"] == "DONE":
-                            r["done_senders"].add(sid)
-                            if len(r["done_senders"]) == len(r["peers"]):
-                                r["all_done"].set()
-                        else:
-                            r["delivered"].append((sid, cur["seq"]))
-                            print(f"Entregue FIFO: msg {cur['seq']} do peer {sid}")
+                        self._on_fifo_deliver(r, cur, to_send)
 
         for pkt_out, addr in to_send:
             self._send_udp(pkt_out, addr)
 
-    def _multicast(self, ptype, seq):
+    def _on_fifo_deliver(self, r, pkt, to_send):
+        """Chamado (com self.lock) para cada pacote entregue em ordem FIFO de seu remetente."""
+        sid = pkt["sender_id"]
+        ts = pkt["ts"]
+        # Regra de recepcao do relogio de Lamport
+        r["clock"] = max(r["clock"], ts) + 1
+        r["latest"][sid] = (ts, sid)
+
+        if pkt["type"] == "DONE":
+            r["done_senders"].add(sid)
+        elif pkt["type"] == "DATA":
+            if r["ordering"] == "fifo":
+                # Sem ordem total: aplica assim que chega na ordem FIFO do remetente
+                self._apply(r, sid, pkt["msg_no"], ts, pkt["cmd"])
+            else:
+                heapq.heappush(r["queue"], (ts, sid, pkt["msg_no"], pkt["cmd"]))
+                # Confirma o recebimento com o relogio atual para que os demais possam
+                # concluir que nao recebera de mim nenhuma mensagem com timestamp menor.
+                if sid != r["my_id"] and not r["done_sent"]:
+                    to_send.extend(self._prepare_multicast(r, "TS_ACK"))
+
+        if r["ordering"] == "total":
+            self._deliver_total_order(r)
+
+        if len(r["done_senders"]) == len(r["peers"]) and not r["queue"]:
+            r["all_done"].set()
+
+    def _deliver_total_order(self, r):
+        """Aplica a cabeca da fila (menor (ts, remetente)) quando ela e estavel: todos os
+        demais peers ja enviaram algo com timestamp maior, ou ja encerraram (DONE).
+        Como os canais sao FIFO, nenhuma mensagem com timestamp menor pode chegar depois."""
+        n = len(r["peers"])
+        while r["queue"]:
+            ts, sid, msg_no, cmd = r["queue"][0]
+            stable = all(
+                q == sid or q in r["done_senders"] or r["latest"][q] > (ts, sid) for q in range(n)
+            )
+            if not stable:
+                break
+            heapq.heappop(r["queue"])
+            self._apply(r, sid, msg_no, ts, cmd)
+
+    def _apply(self, r, sid, msg_no, ts, cmd):
+        status = r["book"].apply(cmd)
+        r["applied"].append((sid, msg_no))
+        print(f"[{r['ordering']} ts={ts:>3}] peer {sid} #{msg_no:<3} {fmt_cmd(cmd):<40} -> {status}")
+
+    # ------------------------------------------------------------------ envio
+    def _prepare_multicast(self, r, ptype, **fields):
+        """Registra (com self.lock) um pacote no fluxo FIFO do remetente e devolve os envios."""
+        seq = r["next_seq"]
+        r["next_seq"] += 1
+        r["clock"] += 1  # Regra de envio do relogio de Lamport
+        pkt = {
+            "type": ptype,
+            "round_id": r["round_id"],
+            "sender_id": r["my_id"],
+            "seq": seq,
+            "ts": r["clock"],
+            **fields,
+        }
+        now = time.monotonic()
+        r["sent_packets"][seq] = pkt
+        r["pending_acks"][seq] = {pid: now for pid in range(len(r["peers"]))}
+        if ptype == "DONE":
+            r["done_sent"] = True
+        return [(pkt, addr) for addr in r["peers"]]
+
+    def _multicast(self, ptype, **fields):
         with self.lock:
-            r = self.round
-            pkt = {"type": ptype, "round_id": r["round_id"], "sender_id": r["my_id"], "seq": seq}
-            now = time.monotonic()
-            r["sent_packets"][seq] = pkt
-            r["pending_acks"][seq] = {pid: now for pid in range(len(r["peers"]))}
-            if ptype == "DONE":
-                r["done_sent"] = True
-            targets = list(r["peers"])
-        for addr in targets:
+            out = self._prepare_multicast(self.round, ptype, **fields)
+        for pkt, addr in out:
             self._send_udp(pkt, addr)
 
-    def run_round(self, round_id, peer_id, num_msgs):
+    # ------------------------------------------------------------------ geracao de ordens
+    @staticmethod
+    def _gerar_comando(rng, peer_id, k, minhas_ordens):
+        """Gera uma ordem aleatoria de um cliente desta corretora. Precos em faixa estreita
+        (R$ 24,80 a R$ 25,20) para que compras e vendas de peers diferentes se cruzem."""
+        oid = f"p{peer_id}-{k}"
+        user = f"p{peer_id}_u{rng.randrange(3)}"
+        x = rng.random()
+        if minhas_ordens and x < 0.2:
+            alvo = rng.choice(list(minhas_ordens))
+            return {"op": "CANCELA", "id": alvo, "user": minhas_ordens[alvo]}
+        qty = rng.randrange(10, 101, 10)
+        side = rng.choice(("COMPRA", "VENDA"))
+        minhas_ordens[oid] = user
+        if x < 0.3:
+            return {"op": f"{side}_MERCADO", "id": oid, "user": user, "qty": qty}
+        return {"op": side, "id": oid, "user": user, "qty": qty, "price": rng.randrange(2480, 2521, 5)}
+
+    # ------------------------------------------------------------------ rodada
+    def run_round(self, round_id, peer_id, num_msgs, ordering):
+        ordering = ordering or self.default_ordering
+
         # 1. Busca lista atual de peers no GroupManager via gRPC
         with grpc.insecure_channel(self.gm_addr) as ch:
             resp = rpc.GroupManagerStub(ch).ListPeers(pb.Empty(), timeout=5)
@@ -191,8 +283,10 @@ class ReliableFifoPeer:
                 "round_id": round_id,
                 "my_id": peer_id,
                 "peers": peers,
+                "ordering": ordering,
                 "ready_acks": set(),
                 "handshake_done": threading.Event(),
+                "next_seq": 0,
                 "sent_packets": {},
                 "pending_acks": {},
                 "done_sent": False,
@@ -201,7 +295,13 @@ class ReliableFifoPeer:
                 "holdback": {i: {} for i in range(n_peers)},
                 "done_senders": set(),
                 "all_done": threading.Event(),
-                "delivered": [],
+                # Ordem total (Lamport)
+                "clock": 0,
+                "latest": {i: (-1, i) for i in range(n_peers)},
+                "queue": [],
+                # Aplicacao: replica do livro de ofertas
+                "book": OrderBook(),
+                "applied": [],
                 "retransmissions": 0,
                 "buffered_fifo": 0,
                 "duplicates_discarded": 0,
@@ -217,33 +317,51 @@ class ReliableFifoPeer:
                 self._send_udp({"type": "READY", "round_id": round_id, "sender_id": peer_id}, peers[i])
             r["handshake_done"].wait(timeout=0.15)
 
-        print(f"Peer {peer_id}: handshake concluido com {n_peers} peers.")
+        print(f"Peer {peer_id}: handshake concluido com {n_peers} peers (ordenacao: {ordering}).")
 
-        # 3. Envio multicast de mensagens DATA + marcador DONE sequenciado no fluxo FIFO
-        for seq in range(num_msgs):
+        # 3. Multicast das ordens dos clientes desta corretora + marcador DONE
+        rng = random.Random(None if self.seed is None else self.seed * 1000 + round_id * 100 + peer_id)
+        minhas_ordens = {}
+        for k in range(num_msgs):
             time.sleep(random.uniform(0.01, 0.08))
-            self._multicast("DATA", seq)
-        self._multicast("DONE", num_msgs)
+            cmd = self._gerar_comando(rng, peer_id, k, minhas_ordens)
+            self._multicast("DATA", msg_no=k, cmd=cmd)
+        self._multicast("DONE")
 
-        # 4. Aguarda entrega do DONE de todos e ACK de tudo que enviou
+        # 4. Aguarda aplicar tudo (DONE de todos) e ACK de tudo que enviou
         r["all_done"].wait()
         r["all_acked"].wait()
 
         # 5. Salva log local e envia ao ComparisonServer via gRPC
+        book = r["book"]
+        state_hash = book.state_hash()
         with open(f"logfile{peer_id}.log", "w", encoding="utf-8") as f:
-            f.write(str(r["delivered"]))
+            f.write(f"ordenacao={ordering} hash={state_hash}\n")
+            f.write(f"aplicadas={r['applied']}\n")
+            f.write(f"negocios={book.trades}\n")
+            f.write(f"livro_final={book.snapshot()}\n")
 
         log_msg = pb.PeerLog(
             round_id=round_id,
             peer_id=peer_id,
-            messages=[pb.MessageRecord(sender_id=s, seq=seq) for s, seq in r["delivered"]],
+            messages=[pb.MessageRecord(sender_id=s, seq=seq) for s, seq in r["applied"]],
             retransmissions=r["retransmissions"],
             buffered_fifo=r["buffered_fifo"],
             duplicates_discarded=r["duplicates_discarded"],
+            ordering=ordering,
+            state_hash=state_hash,
+            trades=[
+                pb.Trade(buyer=b, seller=s, qty=q, price=p, buy_id=bid, sell_id=sid)
+                for b, s, q, p, bid, sid in book.trades
+            ],
+            resting_orders=len(book.resting),
         )
         with grpc.insecure_channel(self.cs_addr) as ch:
             rpc.ComparisonStub(ch).SubmitLog(log_msg, timeout=10)
-        print(f"Peer {peer_id}: rodada {round_id} concluida e log enviado.")
+        print(
+            f"Peer {peer_id}: rodada {round_id} concluida - {len(book.trades)} negocios, "
+            f"hash {state_hash[:12]}. Log enviado."
+        )
 
     def register(self):
         with grpc.insecure_channel(self.gm_addr) as ch:
@@ -276,7 +394,7 @@ class PeerControlServicer(rpc.PeerControlServicer):
     def StartRound(self, request, context):
         threading.Thread(
             target=self.peer.run_round,
-            args=(request.round_id, request.peer_id, request.num_msgs),
+            args=(request.round_id, request.peer_id, request.num_msgs, request.ordering),
             daemon=True,
         ).start()
         return pb.Ack(ok=True, message=f"Rodada {request.round_id} iniciada")
@@ -288,7 +406,7 @@ class PeerControlServicer(rpc.PeerControlServicer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Peer MPComm (gRPC + UDP Confiavel/FIFO)")
+    parser = argparse.ArgumentParser(description="Peer MPComm - Livro de ofertas replicado")
     parser.add_argument("--gm-addr", default=f"{GROUPMNGR_ADDR}:{GROUPMNGR_PORT}")
     parser.add_argument("--cs-addr", default=f"{SERVER_ADDR}:{SERVER_PORT}")
     parser.add_argument("--host", default=None, help="IP anunciado ao GroupManager")
@@ -296,9 +414,16 @@ def main():
     parser.add_argument("--udp-port", type=int, default=PEER_UDP_PORT)
     parser.add_argument("--drop-rate", type=float, default=0.0, help="Taxa simulada de perda [0..1)")
     parser.add_argument("--max-delay-ms", type=int, default=0, help="Atraso maximo simulado em ms")
+    parser.add_argument(
+        "--ordering",
+        choices=("total", "fifo"),
+        default="total",
+        help="Ordenacao usada se o ComparisonServer nao especificar uma na rodada",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="Semente para gerar as ordens")
     args = parser.parse_args()
 
-    peer = ReliableFifoPeer(args)
+    peer = ReplicatedOrderBookPeer(args)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     rpc.add_PeerControlServicer_to_server(PeerControlServicer(peer), server)
     server.add_insecure_port(f"0.0.0.0:{args.rpc_port}")
