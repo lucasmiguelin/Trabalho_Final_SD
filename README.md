@@ -7,6 +7,8 @@ Disciplina de Sistemas Distribuídos — Instituto de Informática (INF/UFG), Pr
 Evolução do sistema de comunicação multicast [`MPComm`](https://github.com/professorfabio/MPComm). O sistema original mostra como a falta de ordenação de mensagens quebra um sistema que escala geograficamente. Aqui ele vira um **livro de ofertas replicado** (o motor de casamento de uma bolsa de valores), cujas réplicas ficam consistentes graças a um **multicast totalmente ordenado**.
 
 > 📄 A documentação completa (funcionalidades, arquitetura, detalhes de implementação, verificação e como executar) está em **[`MPComm/README.md`](MPComm/README.md)**.
+>
+> 🎥 **Vídeo de demonstração:** _(adicionar o link aqui)_ · 🖥️ [Saída real de uma execução](MPComm/README.md#5-saída-real-de-uma-execução) · 🔀 [Fluxo de uma rodada](MPComm/README.md#fluxo-de-uma-rodada-caso-de-uso)
 
 ## Partes do trabalho
 

@@ -14,9 +14,24 @@ Este repositório reúne as Partes 1, 2 e 3 (com o histórico original de cada u
 O que a Parte 3 acrescenta:
 
 1. Uma **camada de coordenação separada** (`ordering.py`), independente de rede. Ela implementa o multicast totalmente ordenado com relógios de Lamport e mantém a estratégia `fifo` como contraprova.
-2. **Verificação formal por simulação** (`test_total_order.py`). Em 1.000+ intercalações aleatórias da rede, as réplicas aplicam a mesma sequência, que respeita a ordem FIFO e a causalidade.
+2. **Verificação por simulação** (`test_total_order.py`). Em 1.000+ intercalações aleatórias da rede, as réplicas aplicam a mesma sequência, que respeita a ordem FIFO e a causalidade.
 3. **Verificação em execução** no `ComparisonServer`. Ele compara a sequência aplicada, o hash do estado e os invariantes do livro, e mede o custo da coordenação: pacotes por tipo, latência e tempo de espera na fila.
 4. **Experimento automatizado** (`experimento.py`) com quatro cenários de rede, incluindo uma emulação de **duas regiões geográficas**, o problema original do MPComm.
+
+🎥 **Vídeo de demonstração:** _(adicionar o link aqui)_
+
+### Parte 2 × Parte 3: o que mudou
+
+A Parte 2 já trazia um protótipo de ordem total embutido no peer, só para demonstrar a aplicação. A Parte 3 transforma esse protótipo num mecanismo de coordenação próprio, mostra que ele funciona e mede o seu custo:
+
+| Aspecto | Parte 2 | Parte 3 |
+| :--- | :--- | :--- |
+| Onde está a ordem total | Misturada ao transporte UDP dentro de `peerCommunicatorUDP.py` | Camada própria em `ordering.py` (padrão *Strategy*), sem sockets nem gRPC |
+| Como trocar de mecanismo | `if ordering == "fifo"` espalhado pelo peer | Registrar uma classe em `STRATEGIES` (é assim que a Parte 4 vai entrar) |
+| Verificação da consistência | Hash do estado ao fim da rodada | Hash + **sequência aplicada idêntica** + **invariantes do livro**, em toda rodada |
+| Testes do mecanismo | Nenhum (só o exemplo do livro em `test_orderbook.py`) | Rede simulada com 1.000+ intercalações, testes de FIFO e causalidade e contraprova `fifo` |
+| Custo da coordenação | Não medido | Pacotes por tipo, latência, espera na fila e análise O(N²) |
+| Cenários de rede | Perda e atraso aleatórios | + latência fixa por peer (**duas regiões**) e experimento automatizado em 4 cenários |
 
 ---
 
@@ -97,6 +112,51 @@ Baseado no exemplo *Totally ordered multicasting* do Cap. 5 (Coordenação, rel�
 
 Esses custos motivam a Parte 4: um mecanismo mais leve, com menos trocas de mensagens.
 
+### Fluxo de uma rodada (caso de uso)
+
+O operador digita `20 total` no `ComparisonServer`. A rodada percorre todo o sistema:
+
+```mermaid
+sequenceDiagram
+    actor Op as Operador
+    participant CS as ComparisonServer
+    participant GM as GroupManager
+    participant P as Peers (corretoras)
+    Op->>CS: "20 total"
+    CS->>GM: ListPeers() [gRPC]
+    GM-->>CS: lista de peers
+    CS->>P: StartRound(round_id, peer_id, 20, "total") [gRPC]
+    P->>P: READY / READY_ACK [UDP] (todos prontos)
+    loop 20 ordens por peer
+        P->>P: DATA(ts, ordem) + TS_ACK [UDP confiável e FIFO]
+        Note over P: cada réplica aplica a ordem ao livro<br/>quando ela fica estável na fila
+    end
+    P->>P: DONE
+    P->>CS: SubmitLog(sequência, negócios, hash, métricas) [gRPC]
+    CS->>Op: "Sequencia aplicada identica: SIM"<br/>"Replicas CONSISTENTES" + custo
+```
+
+### Exemplo: uma ordem atravessando o mecanismo
+
+Três peers. O peer 0 envia uma ordem quando o seu relógio de Lamport vale 4:
+
+```mermaid
+sequenceDiagram
+    participant P0 as Peer 0
+    participant P1 as Peer 1
+    participant P2 as Peer 2
+    P0->>P1: DATA ts=5 "COMPRA p0-3 50 @ 25,10"
+    P0->>P2: DATA ts=5
+    Note over P0,P2: as três réplicas colocam (5, P0) na fila, ordenada por (ts, remetente)
+    P1->>P0: TS_ACK ts=7
+    P1->>P2: TS_ACK ts=7
+    P2->>P0: TS_ACK ts=8
+    P2->>P1: TS_ACK ts=8
+    Note over P0,P2: de cada outro peer já chegou algo com carimbo > (5, P0):<br/>a cabeça está estável e é aplicada ao livro, na mesma posição em todas as réplicas
+```
+
+Se outra ordem com carimbo menor ainda estiver a caminho, por exemplo `(4, P2)`, ela chega antes do `TS_ACK` do peer 2 porque o canal é FIFO. Ela entra na fila à frente de `(5, P0)` e é aplicada primeiro em todas as réplicas. Sem esse mecanismo (`fifo`), cada réplica aplicaria as duas ordens na sequência em que os pacotes chegaram, que é diferente em cada uma.
+
 ### Estratégia de contraprova: `fifo`
 
 `FifoOrder` aplica cada comando assim que ele é entregue na ordem FIFO do seu remetente, sem nenhuma coordenação entre remetentes. Mantém a ordem por remetente, mas não a global, e serve para mostrar que **sem o mecanismo as réplicas divergem**.
@@ -157,9 +217,72 @@ if need_ack:
 
 ---
 
-## 5. Verificação da eficácia
+## 5. Saída real de uma execução
 
-### 5.1 Simulação (`test_total_order.py`)
+Três peers na mesma máquina, com 20% de perda e até 200 ms de atraso (`--drop-rate 0.2 --max-delay-ms 200 --seed 3`). No `ComparisonServer` foram digitadas duas rodadas de 8 ordens por peer, primeiro sem coordenação e depois com ordem total. Trechos da saída, sem edição além dos cortes:
+
+**Rodada `8 fifo` (sem coordenação): as réplicas divergem**
+
+```text
+--- Resultado da Rodada ---
+Peers: 3 | Msgs/peer: 8 | Esperado/peer: 24
+Mensagens perdidas         : 0
+Duplicatas entregues       : 0
+Violacoes de ordem FIFO    : 0
+Divergencias ordem global  : 17 / 24
+Sequencia aplicada identica: NAO
+Stats UDP -> retransmissoes=66, retidas_fifo=41, duplicatas_descartadas=30
+
+--- Livro de ofertas replicado (ordenacao: fifo) ---
+Peer 0:   8 negocios |   9 ordens no livro | hash df66e9a15ddd55d9
+Peer 1:   6 negocios |   8 ordens no livro | hash 4d3171de877caf5b
+Peer 2:   7 negocios |   8 ordens no livro | hash b29ad3d775040007
+Replicas DIVERGENTES: peers [1, 2] diferem do peer 0.
+  Primeiro negocio divergente (indice 0):
+    peer 0: p0_u1 compra 30 de p2_u2 @ 24,90 (p0-0/p2-2)
+    peer 1: p2_u1 compra 30 de p2_u2 @ 24,90 (p2-5/p2-2)
+```
+
+O transporte cumpriu sua parte: nada se perdeu e a ordem FIFO de cada remetente foi respeitada. Mesmo assim, a mesma venda de `p2_u2` foi para `p0_u1` numa corretora e para `p2_u1` em outra. Cada réplica fechou um número diferente de negócios.
+
+**Rodada `8 total` (ordem total de Lamport): as réplicas ficam idênticas**
+
+```text
+--- Resultado da Rodada ---
+Peers: 3 | Msgs/peer: 8 | Esperado/peer: 24
+Mensagens perdidas         : 0
+Duplicatas entregues       : 0
+Violacoes de ordem FIFO    : 0
+Divergencias ordem global  : 0 / 24
+Sequencia aplicada identica: SIM
+
+--- Livro de ofertas replicado (ordenacao: total) ---
+Peer 0:   8 negocios |   9 ordens no livro | hash 15efd3da360f5543
+Peer 1:   8 negocios |   9 ordens no livro | hash 15efd3da360f5543
+Peer 2:   8 negocios |   9 ordens no livro | hash 15efd3da360f5543
+Replicas CONSISTENTES: mesmo estado em todas.
+
+--- Custo da coordenacao ---
+Pacotes UDP enviados : ACK=166, DATA=123, DONE=17, READY=20, READY_ACK=16, TS_ACK=67
+Por comando          : 17.0 pacotes no total, 2.8 TS_ACK
+Latencia envio->aplic: media 541 ms | p95 903 ms | espera na fila apos FIFO 203 ms | rodada 2.2 s
+```
+
+No terminal de cada peer aparece cada ordem aplicada, com o seu carimbo de Lamport. As duas primeiras linhas mostram o desempate pelo remetente: as duas ordens têm `ts=1`, e a do peer 1 vem antes da do peer 2 em **todas** as réplicas.
+
+```text
+[total ts=  1] peer 1 #0   VENDA p1-0 p1_u2 50 @ 25,20              -> NO_LIVRO
+[total ts=  1] peer 2 #0   VENDA p2-0 p2_u1 70 @ 25,10              -> NO_LIVRO
+[total ts=  2] peer 1 #1   COMPRA p1-1 p1_u0 50 @ 25,20             -> EXECUTADA (1 negocio(s))
+[total ts=  3] peer 1 #2   VENDA p1-2 p1_u0 70 @ 25,10              -> NO_LIVRO
+[total ts=  4] peer 2 #1   CANCELA p2-0 (p2_u1)                     -> CANCELADA (20 restantes)
+```
+
+---
+
+## 6. Verificação da eficácia
+
+### 6.1 Simulação (`test_total_order.py`)
 
 A camada de ordenação é testada com uma **rede em memória** que tem as mesmas garantias do transporte: canais confiáveis e FIFO, mas com atrasos arbitrários. A cada passo, uma semente aleatória escolhe se um processo envia ou se algum canal entrega. Cada semente é uma intercalação diferente de eventos.
 
@@ -178,7 +301,7 @@ Para conferir que os testes realmente detectam erros, a condição de estabilida
 python3 -m unittest test_total_order test_orderbook -v
 ```
 
-### 5.2 Experimento com o sistema distribuído real (`experimento.py`)
+### 6.2 Experimento com o sistema distribuído real (`experimento.py`)
 
 O script sobe GroupManager, N peers e ComparisonServer como processos separados que se comunicam por gRPC e UDP. Em cada cenário, alterna rodadas `fifo` e `total`. O resultado abaixo veio de `python3 experimento.py --reps 5 --msgs 20`, com 5 repetições por estratégia e 20 ordens por peer:
 
@@ -205,7 +328,7 @@ Esses números são a **linha de base** com que o mecanismo mais leve da Parte 4
 
 ---
 
-## 6. Como executar
+## 7. Como executar
 
 ### Pré-requisitos
 
