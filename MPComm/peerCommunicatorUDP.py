@@ -1,10 +1,11 @@
 import argparse
-import heapq
 import json
 import random
 import socket
+import statistics
 import threading
 import time
+from collections import Counter
 from concurrent import futures
 
 import grpc
@@ -22,6 +23,7 @@ from constMP import (
     get_local_ip,
 )
 from orderbook import OrderBook, fmt_cmd
+from ordering import STRATEGIES, make_strategy
 
 # Tipos de pacote que trafegam no fluxo confiavel/FIFO de cada remetente (com seq, ACK e retransmissao)
 STREAM_TYPES = ("DATA", "TS_ACK", "DONE")
@@ -33,8 +35,9 @@ class ReplicatedOrderBookPeer:
     Camadas:
       - Controle cliente-servidor via gRPC (Parte 1a).
       - Multicast UDP confiavel e FIFO por remetente (Parte 1b).
-      - Multicast com ordem TOTAL via relogios de Lamport (Parte 2), usado para aplicar
-        os comandos do livro de ofertas na mesma ordem em todas as replicas.
+      - Camada de ordenacao/coordenacao plugavel (Parte 3, ordering.py): decide quando
+        cada comando entregue em ordem FIFO pode ser aplicado a replica. A estrategia
+        "total" (relogios de Lamport) garante a mesma sequencia em todas as replicas.
     """
 
     def __init__(self, args):
@@ -46,6 +49,7 @@ class ReplicatedOrderBookPeer:
         self.udp_port = args.udp_port
         self.drop_rate = args.drop_rate
         self.max_delay_ms = args.max_delay_ms
+        self.extra_delay_ms = args.extra_delay_ms
         self.default_ordering = args.ordering
         self.seed = args.seed
 
@@ -58,19 +62,29 @@ class ReplicatedOrderBookPeer:
         self.stop_event = threading.Event()
         self.round = None
         self.past_rounds = {}  # round_id -> (my_id, peers) para responder ACKs atrasados
+        self.stats_lock = threading.Lock()
+        self.packets_sent = Counter()  # pacotes UDP enviados por tipo (inclui retransmissoes)
 
         threading.Thread(target=self._recv_loop, daemon=True).start()
         threading.Thread(target=self._retransmit_loop, daemon=True).start()
 
     # ------------------------------------------------------------------ transporte UDP
     def _send_udp(self, packet, addr):
-        """Envia pacote UDP com perda e atraso simulados opcionais."""
+        """Envia pacote UDP com perda e atraso simulados opcionais.
+
+        --extra-delay-ms soma uma latencia FIXA a tudo que este peer envia para os outros,
+        emulando um peer hospedado em outra regiao geografica (escalabilidade geografica).
+        """
+        with self.stats_lock:
+            self.packets_sent[packet["type"]] += 1
         if self.drop_rate > 0 and random.random() < self.drop_rate:
             return
         raw = json.dumps(packet).encode("utf-8")
-        if self.max_delay_ms > 0:
-            delay = random.uniform(0, self.max_delay_ms) / 1000.0
-            threading.Timer(delay, self._raw_sendto, args=(raw, addr)).start()
+        delay_ms = random.uniform(0, self.max_delay_ms) if self.max_delay_ms > 0 else 0.0
+        if self.extra_delay_ms > 0 and tuple(addr) != (self.host, self.udp_port):
+            delay_ms += self.extra_delay_ms
+        if delay_ms > 0:
+            threading.Timer(delay_ms / 1000.0, self._raw_sendto, args=(raw, addr)).start()
         else:
             self._raw_sendto(raw, addr)
 
@@ -177,64 +191,45 @@ class ReplicatedOrderBookPeer:
             self._send_udp(pkt_out, addr)
 
     def _on_fifo_deliver(self, r, pkt, to_send):
-        """Chamado (com self.lock) para cada pacote entregue em ordem FIFO de seu remetente."""
-        sid = pkt["sender_id"]
-        ts = pkt["ts"]
-        # Regra de recepcao do relogio de Lamport
-        r["clock"] = max(r["clock"], ts) + 1
-        r["latest"][sid] = (ts, sid)
-
-        if pkt["type"] == "DONE":
-            r["done_senders"].add(sid)
-        elif pkt["type"] == "DATA":
-            if r["ordering"] == "fifo":
-                # Sem ordem total: aplica assim que chega na ordem FIFO do remetente
-                self._apply(r, sid, pkt["msg_no"], ts, pkt["cmd"])
-            else:
-                heapq.heappush(r["queue"], (ts, sid, pkt["msg_no"], pkt["cmd"]))
-                # Confirma o recebimento com o relogio atual para que os demais possam
-                # concluir que nao recebera de mim nenhuma mensagem com timestamp menor.
-                if sid != r["my_id"] and not r["done_sent"]:
-                    to_send.extend(self._prepare_multicast(r, "TS_ACK"))
-
-        if r["ordering"] == "total":
-            self._deliver_total_order(r)
-
-        if len(r["done_senders"]) == len(r["peers"]) and not r["queue"]:
+        """Chamado (com self.lock) para cada pacote entregue em ordem FIFO de seu remetente.
+        A estrategia de ordenacao decide o que ja pode ser aplicado a replica."""
+        if pkt["type"] == "DATA":
+            r["t_fifo"][(pkt["sender_id"], pkt["msg_no"])] = time.time()
+        ready, need_ack = r["order"].on_fifo_deliver(pkt)
+        for d in ready:
+            self._apply(r, d)
+        if need_ack:
+            # Confirmacao com o meu relogio atual: permite aos demais concluirem que nao
+            # recebera de mim nenhuma mensagem com timestamp menor (ordem total).
+            to_send.extend(self._prepare_multicast(r, "TS_ACK"))
+        if r["order"].finished():
             r["all_done"].set()
 
-    def _deliver_total_order(self, r):
-        """Aplica a cabeca da fila (menor (ts, remetente)) quando ela e estavel: todos os
-        demais peers ja enviaram algo com timestamp maior, ou ja encerraram (DONE).
-        Como os canais sao FIFO, nenhuma mensagem com timestamp menor pode chegar depois."""
-        n = len(r["peers"])
-        while r["queue"]:
-            ts, sid, msg_no, cmd = r["queue"][0]
-            stable = all(
-                q == sid or q in r["done_senders"] or r["latest"][q] > (ts, sid) for q in range(n)
-            )
-            if not stable:
-                break
-            heapq.heappop(r["queue"])
-            self._apply(r, sid, msg_no, ts, cmd)
-
-    def _apply(self, r, sid, msg_no, ts, cmd):
-        status = r["book"].apply(cmd)
-        r["applied"].append((sid, msg_no))
-        print(f"[{r['ordering']} ts={ts:>3}] peer {sid} #{msg_no:<3} {fmt_cmd(cmd):<40} -> {status}")
+    def _apply(self, r, d):
+        status = r["book"].apply(d.cmd)
+        now = time.time()
+        r["applied"].append((d.sender, d.msg_no))
+        if d.t_send is not None:
+            r["latencies"].append((now - d.t_send) * 1000.0)
+        t_fifo = r["t_fifo"].pop((d.sender, d.msg_no), None)
+        if t_fifo is not None:
+            r["hold_times"].append((now - t_fifo) * 1000.0)
+        print(
+            f"[{r['ordering']} ts={d.ts:>3}] peer {d.sender} #{d.msg_no:<3} "
+            f"{fmt_cmd(d.cmd):<40} -> {status}"
+        )
 
     # ------------------------------------------------------------------ envio
     def _prepare_multicast(self, r, ptype, **fields):
         """Registra (com self.lock) um pacote no fluxo FIFO do remetente e devolve os envios."""
         seq = r["next_seq"]
         r["next_seq"] += 1
-        r["clock"] += 1  # Regra de envio do relogio de Lamport
         pkt = {
             "type": ptype,
             "round_id": r["round_id"],
             "sender_id": r["my_id"],
             "seq": seq,
-            "ts": r["clock"],
+            "ts": r["order"].stamp(ptype),  # timestamp de Lamport definido pela estrategia
             **fields,
         }
         now = time.monotonic()
@@ -293,21 +288,24 @@ class ReplicatedOrderBookPeer:
                 "all_acked": threading.Event(),
                 "expected_seq": {i: 0 for i in range(n_peers)},
                 "holdback": {i: {} for i in range(n_peers)},
-                "done_senders": set(),
                 "all_done": threading.Event(),
-                # Ordem total (Lamport)
-                "clock": 0,
-                "latest": {i: (-1, i) for i in range(n_peers)},
-                "queue": [],
+                # Camada de ordenacao (Parte 3): "fifo" ou "total" (Lamport)
+                "order": make_strategy(ordering, peer_id, n_peers),
                 # Aplicacao: replica do livro de ofertas
                 "book": OrderBook(),
                 "applied": [],
+                "latencies": [],  # ms entre o envio do DATA e sua aplicacao nesta replica
+                "hold_times": [],  # ms entre a entrega FIFO e a aplicacao (espera da ordem total)
+                "t_fifo": {},
                 "retransmissions": 0,
                 "buffered_fifo": 0,
                 "duplicates_discarded": 0,
             }
             self.past_rounds[round_id] = (peer_id, peers)
             r = self.round
+        with self.stats_lock:
+            self.packets_sent.clear()
+        t_start = time.time()
 
         # 2. Handshake confiavel (READY / READY_ACK)
         while not r["handshake_done"].is_set() and not self.stop_event.is_set():
@@ -325,12 +323,15 @@ class ReplicatedOrderBookPeer:
         for k in range(num_msgs):
             time.sleep(random.uniform(0.01, 0.08))
             cmd = self._gerar_comando(rng, peer_id, k, minhas_ordens)
-            self._multicast("DATA", msg_no=k, cmd=cmd)
+            self._multicast("DATA", msg_no=k, cmd=cmd, t_send=time.time())
         self._multicast("DONE")
 
         # 4. Aguarda aplicar tudo (DONE de todos) e ACK de tudo que enviou
         r["all_done"].wait()
         r["all_acked"].wait()
+        duration_ms = (time.time() - t_start) * 1000.0
+        with self.stats_lock:
+            packets_sent = dict(self.packets_sent)
 
         # 5. Salva log local e envia ao ComparisonServer via gRPC
         book = r["book"]
@@ -340,6 +341,7 @@ class ReplicatedOrderBookPeer:
             f.write(f"aplicadas={r['applied']}\n")
             f.write(f"negocios={book.trades}\n")
             f.write(f"livro_final={book.snapshot()}\n")
+            f.write(f"pacotes_enviados={packets_sent}\n")
 
         log_msg = pb.PeerLog(
             round_id=round_id,
@@ -355,6 +357,13 @@ class ReplicatedOrderBookPeer:
                 for b, s, q, p, bid, sid in book.trades
             ],
             resting_orders=len(book.resting),
+            packets_sent=packets_sent,
+            latency_avg_ms=_mean(r["latencies"]),
+            latency_p95_ms=_p95(r["latencies"]),
+            latency_max_ms=max(r["latencies"], default=0.0),
+            hold_avg_ms=_mean(r["hold_times"]),
+            round_duration_ms=duration_ms,
+            book_ok=book.check_invariants(),
         )
         with grpc.insecure_channel(self.cs_addr) as ch:
             rpc.ComparisonStub(ch).SubmitLog(log_msg, timeout=10)
@@ -387,6 +396,17 @@ class ReplicatedOrderBookPeer:
         self.sock.close()
 
 
+def _mean(xs):
+    return statistics.fmean(xs) if xs else 0.0
+
+
+def _p95(xs):
+    if not xs:
+        return 0.0
+    ys = sorted(xs)
+    return ys[min(len(ys) - 1, int(round(0.95 * (len(ys) - 1))))]
+
+
 class PeerControlServicer(rpc.PeerControlServicer):
     def __init__(self, peer):
         self.peer = peer
@@ -415,8 +435,14 @@ def main():
     parser.add_argument("--drop-rate", type=float, default=0.0, help="Taxa simulada de perda [0..1)")
     parser.add_argument("--max-delay-ms", type=int, default=0, help="Atraso maximo simulado em ms")
     parser.add_argument(
+        "--extra-delay-ms",
+        type=int,
+        default=0,
+        help="Latencia fixa somada aos envios para outros peers (emula outra regiao)",
+    )
+    parser.add_argument(
         "--ordering",
-        choices=("total", "fifo"),
+        choices=sorted(STRATEGIES),
         default="total",
         help="Ordenacao usada se o ComparisonServer nao especificar uma na rodada",
     )

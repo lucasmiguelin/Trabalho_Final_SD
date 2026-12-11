@@ -62,6 +62,19 @@ class OrderBook:
         strip = lambda o: [o["id"], o["user"], o["qty"], o["price"]]
         return {"compras": [strip(o) for o in bids], "vendas": [strip(o) for o in asks]}
 
+    def check_invariants(self):
+        """Invariantes de um livro de ofertas correto, verificados ao fim da rodada:
+        - nenhuma ordem em repouso com quantidade <= 0;
+        - livro nao cruzado: melhor compra < melhor venda (senao deveriam ter casado);
+        - todo negocio tem quantidade e preco positivos."""
+        if any(o["qty"] <= 0 for o in self.resting.values()):
+            return False
+        bids = [o["price"] for o in self.resting.values() if o["side"] == "C"]
+        asks = [o["price"] for o in self.resting.values() if o["side"] == "V"]
+        if bids and asks and max(bids) >= min(asks):
+            return False
+        return all(q > 0 and p > 0 for _, _, q, p, _, _ in self.trades)
+
     def state_hash(self):
         data = json.dumps({"trades": self.trades, "livro": self.snapshot()}, sort_keys=True)
         return hashlib.sha256(data.encode("utf-8")).hexdigest()
