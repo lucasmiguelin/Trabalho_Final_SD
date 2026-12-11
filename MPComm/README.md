@@ -1,131 +1,211 @@
-# MPComm — Trabalho Final de Sistemas Distribuídos (Partes 1 e 2)
+# MPComm — Trabalho Final de Sistemas Distribuídos — Parte 3
 
-Este repositório contém a implementação das **Partes 1 e 2** do trabalho final de Sistemas Distribuídos, evoluindo o código-base `MPComm`:
+**Coordenação baseada em ordenação total de mensagens** para manter consistentes as réplicas de um livro de ofertas.
 
-- **Parte 1a:** Substituição de sockets TCP nas interações cliente-servidor por **RPC com gRPC**.
-- **Parte 1b:** Tratamento de **perda de mensagens** e garantia de **ordenação FIFO** na comunicação multicast entre peers, **mantendo o uso de sockets UDP**.
-- **Parte 2:** As mensagens ganham significado: os peers mantêm um **livro de ofertas replicado**. Um **multicast com ordem total** (relógios de Lamport) garante que todas as réplicas fechem os mesmos negócios. Detalhes na seção 4.
+Este repositório reúne as Partes 1, 2 e 3 (com o histórico original de cada uma) e evolui o código-base [`MPComm`](https://github.com/professorfabio/MPComm) ao longo das partes do trabalho:
 
----
-
-## 1. Funcionalidades e Arquitetura
-
-O sistema mantém os três componentes do `MPComm` original, separando a comunicação em duas camadas:
-
-- **Cliente-Servidor via gRPC (TCP):**
-  - `GroupMngr.py`: gerencia os peers ativos (`Register`, `Unregister`, `ListPeers`, `Stop`), guardando `(ip, rpc_port, udp_port)` de cada processo.
-  - `comparisonServer.py`: coordena o início das rodadas (`StartRound`), recebe os logs de entrega dos peers (`SubmitLog`), encerra o sistema (`Shutdown`/`Stop`) e verifica perdas, duplicatas, violações FIFO e divergências na ordem global.
-  - `peerCommunicatorUDP.py`: registra-se no `GroupManager`, aguarda o comando `StartRound`, realiza o multicast UDP com os demais peers e envia o log final ao `ComparisonServer`.
-- **Multicast Peer-to-Peer via Sockets UDP:**
-  - Troca de datagramas UDP entre todos os peers com confirmação (`ACK`), retransmissão por timeout e entrega ordenada FIFO por remetente.
-
-```text
-  GroupManager (gRPC) ◀── Register / Unregister / ListPeers ──▶ Peers (gRPC + UDP)
-          ▲                                                           ▲   ▲
-          │ ListPeers / Stop                     StartRound/SubmitLog │   │ UDP Multicast
-          └──────────────── ComparisonServer (gRPC) ──────────────────┘   │ (Confiável + FIFO)
-                                                                          ▼
-                                                                    Outros Peers
-```
-
----
-
-## 2. Detalhes de Implementação
-
-### Parte 1a — RPC com gRPC (`mpcomm.proto`)
-
-Todas as interações cliente-servidor originalmente feitas com `socket(AF_INET, SOCK_STREAM)` e `pickle` foram migradas para três serviços definidos em `mpcomm.proto`:
-
-| Interação | Serviço gRPC | Método |
+| Parte | Conteúdo | Entrega |
 | :--- | :--- | :--- |
-| Registro e remoção de peer | `GroupManager` | `Register(PeerInfo)` / `Unregister(PeerInfo)` |
-| Consulta de peers e encerramento | `GroupManager` | `ListPeers(Empty)` / `Stop(Empty)` |
-| Início de rodada e desligamento do peer | `PeerControl` | `StartRound(StartRequest)` / `Shutdown(Empty)` |
-| Envio do log de mensagens recebidas | `Comparison` | `SubmitLog(PeerLog)` |
+| 1a | Sockets TCP do plano de controle trocados por **RPC (gRPC)** | [Parte 1](https://github.com/pedrosnaves/Trabalho_Final_SD) |
+| 1b | Multicast **UDP confiável** (ACK + retransmissão) com **ordem FIFO** | [Parte 1](https://github.com/pedrosnaves/Trabalho_Final_SD) |
+| 2 | Aplicação: **livro de ofertas replicado** (bolsa de valores) | [Parte 2](https://github.com/JulioCesarAraujo/Trabalho_Final_SD) |
+| **3** | **Mecanismo de coordenação por ordem total (relógios de Lamport, Cap. 5)** e **verificação da consistência das réplicas** | este repositório |
 
-Além da migração para gRPC, foram corrigidos problemas do código original, como o `Unregister` ausente no `GroupManager`, a leitura TCP de tamanho fixo (`recv(32768)`) no envio do log e os limites de iteração da comparação em `comparisonServer.py`.
+O que a Parte 3 acrescenta:
 
-### Parte 1b — Confiabilidade e Ordenação FIFO sobre UDP (`peerCommunicatorUDP.py`)
-
-Os datagramas UDP são serializados em JSON com os tipos `READY`, `READY_ACK`, `DATA`, `DONE` e `ACK`:
-
-1. **Handshake confiável:** cada peer envia `READY` periodicamente até receber `READY_ACK` de todos os `N` peers (usando `threading.Event` em vez de *busy-waiting*). Uma única thread de recepção trata todos os tipos de pacote, evitando descarte de mensagens `DATA` recebidas durante o handshake.
-2. **Tratamento de perda de mensagens:** cada mensagem enviada recebe um número de sequência `seq` por remetente e fica registrada em `pending_acks[seq]`. Ao receber `DATA` ou `DONE`, o receptor sempre devolve `ACK` ao remetente. Uma thread auxiliar verifica periodicamente `pending_acks` e retransmite apenas para os peers que ainda não confirmaram após `RETRANSMIT_TIMEOUT` (`0,25 s`).
-3. **Ordenação FIFO e deduplicação:** para cada remetente `s`, o receptor mantém `expected_seq[s]` e um *hold-back buffer* (`holdback[s]`):
-   - `seq < expected_seq[s]`: mensagem duplicada (descartada após reenviar `ACK`).
-   - `seq > expected_seq[s]`: mensagem fora de ordem (retida no `holdback[s]`).
-   - `seq == expected_seq[s]`: mensagem entregue e drenagem sequencial das mensagens já armazenadas em `holdback[s]`.
-4. **Encerramento seguro (`DONE`):** o marcador de término do remetente é enviado como `seq = num_msgs` dentro do mesmo fluxo FIFO. Dessa forma, ele também é protegido por `ACK`/retransmissão e só é processado após todas as mensagens `0 .. num_msgs - 1` daquele remetente terem sido entregues.
-5. **Simulação opcional de falhas:** os parâmetros `--drop-rate` e `--max-delay-ms` permitem injetar descarte e atraso variável assíncrono nos pacotes UDP para demonstrar a recuperação de perdas e a reordenação FIFO em redes locais de baixa latência.
+1. Uma **camada de coordenação separada** (`ordering.py`), independente de rede. Ela implementa o multicast totalmente ordenado com relógios de Lamport e mantém a estratégia `fifo` como contraprova.
+2. **Verificação formal por simulação** (`test_total_order.py`). Em 1.000+ intercalações aleatórias da rede, as réplicas aplicam a mesma sequência, que respeita a ordem FIFO e a causalidade.
+3. **Verificação em execução** no `ComparisonServer`. Ele compara a sequência aplicada, o hash do estado e os invariantes do livro, e mede o custo da coordenação: pacotes por tipo, latência e tempo de espera na fila.
+4. **Experimento automatizado** (`experimento.py`) com quatro cenários de rede, incluindo uma emulação de **duas regiões geográficas**, o problema original do MPComm.
 
 ---
 
-## 3. Comparação: Sockets vs. RPC (Vantagens e Desvantagens)
+## 1. A aplicação: livro de ofertas replicado
 
-| Aspecto | Sockets TCP + `pickle` (Original) | RPC com gRPC (Implementado) |
-| :--- | :--- | :--- |
-| **Vantagens** | Sem dependências externas; controle total dos bytes trafegados; menor overhead em mensagens muito pequenas. | Contrato explícito e tipado (`.proto`); geração automática de stubs; serialização binária segura e independente de linguagem (Protobuf); *framing* TCP e concorrência já resolvidos pelo framework. |
-| **Desvantagens** | Protocolo implícito em dicionários/tuplas; necessidade de controlar manualmente delimitação de mensagens (`recv`); `pickle` preso a Python e inseguro; código repetitivo de abertura/fechamento de conexões. | Exige biblioteca externa (`grpcio`) e etapa de geração de código (`protoc`); maior overhead de protocolo (HTTP/2); menos adequado para comunicação em grupo/multicast assíncrono sobre UDP. |
-
-**Conclusão:** o uso de **gRPC** simplificou e tornou mais confiável todo o plano de controle cliente-servidor (registro, descoberta, disparo de rodadas e coleta de logs), enquanto manter **sockets UDP** no multicast entre peers permitiu controle direto sobre confirmações, retransmissões e *hold-back buffer* FIFO. Como esperado, a ordenação FIFO elimina perdas, duplicatas e inversões de um mesmo remetente, mas ainda permite divergências na ordem **global** entre remetentes distintos — questão tratada nas partes seguintes do trabalho.
-
----
-
-## 4. Parte 2 — Aplicação: Livro de Ofertas Replicado
-
-Na Parte 2 as mensagens ganham significado. Cada peer é uma **corretora** que mantém uma **réplica do livro de ofertas** de um ativo (o motor de casamento de uma bolsa). Cada mensagem `DATA` multicast carrega uma **ordem** de um cliente da corretora. Todas as réplicas precisam fechar **exatamente os mesmos negócios**, porque é a partir deles que dinheiro e ações mudam de dono.
-
-### Comandos (`orderbook.py`)
+Cada peer é uma **corretora** com uma réplica do **livro de ofertas** de um ativo, o motor de casamento de uma bolsa. Cada mensagem multicast carrega uma **ordem** enviada por um cliente da corretora:
 
 | Comando | Efeito |
 | :--- | :--- |
-| `COMPRA id usuario qtd preco` / `VENDA ...` | Ordem limitada: casa com o lado oposto se o preço cruzar; o restante fica no livro |
-| `COMPRA_MERCADO id usuario qtd` / `VENDA_MERCADO ...` | Executa contra os melhores preços disponíveis; o restante é descartado |
-| `CANCELA id` | Remove do livro uma ordem do próprio usuário; falha se ela já tiver sido executada |
+| `COMPRA id usuario qtd preco` / `VENDA ...` | Ordem limitada. Casa com o lado oposto se o preço cruzar; o restante fica no livro. |
+| `COMPRA_MERCADO id usuario qtd` / `VENDA_MERCADO ...` | Executa contra os melhores preços disponíveis; o restante é descartado. |
+| `CANCELA id` | Retira do livro uma ordem do próprio usuário. Falha se ela já tiver sido executada. |
 
-O casamento segue a **prioridade preço-tempo**: primeiro o melhor preço e, em caso de empate, **a ordem que chegou antes**. O negócio é fechado pelo preço da ordem que já estava no livro. Os preços são inteiros em centavos.
+O casamento segue a prioridade **preço-tempo**: primeiro vence o melhor preço e, no empate, a ordem que chegou antes. Por isso **o resultado depende da ordem em que os comandos são aplicados**. Se a ordem for diferente, uma réplica pode registrar a venda para a Ana e outra para a Bia, ou executar uma ordem que em outra réplica já tinha sido cancelada (exemplos em `test_orderbook.py`). Em uma bolsa real, isso significaria dinheiro e ações mudando de dono de forma diferente em cada corretora.
 
-### Por que a ordem das mensagens é crítica
-
-O livro começa com `VENDA v1 carlos 100 @ 25,00`:
-
-1. **Compras concorrentes:** `ana 100 @ 25,00` (peer 0) e `bia 100 @ 25,10` (peer 1). Na ordem ana → bia, quem compra é a **Ana**. Na ordem bia → ana, quem compra é a **Bia**.
-2. **Cancelamento contra execução:** `CANCELA v1` (peer 2) e a compra da Ana. Se o cancelamento chega antes, não há negócio. Se chega depois, o negócio fecha e o cancelamento falha.
-3. **Execução parcial em cascata:** com o livro `ana 50 @ 25` e `bia 50 @ 24`, chega `VENDA_MERCADO davi 80` ao mesmo tempo que o cancelamento da Ana. Conforme a ordem, Davi vende 50 a 25 e 30 a 24, ou vende apenas 50 a 24.
-
-A ordenação **FIFO não resolve** esses casos, porque os comandos vêm de **remetentes diferentes**. Os três exemplos estão em `test_orderbook.py`.
-
-### Multicast com ordem total (relógios de Lamport)
-
-A ordem total foi implementada **sobre** a camada confiável e FIFO da Parte 1b, que já elimina perdas, duplicatas e inversões por remetente:
-
-1. Todo pacote do fluxo de um remetente (`DATA`, `TS_ACK`, `DONE`) recebe um timestamp de Lamport `ts`. No envio, `clock += 1`. Na entrega FIFO, `clock = max(clock, ts) + 1`.
-2. Um `DATA` entregue em ordem FIFO não é aplicado imediatamente. Ele entra numa **fila de prioridade** ordenada por `(ts, remetente)`.
-3. Ao receber um `DATA` de outro peer, o receptor faz multicast de um `TS_ACK` com o seu relógio. O `TS_ACK` também é protegido por `ACK` e retransmissão.
-4. A cabeça da fila só é **aplicada ao livro** quando já chegou de **todos** os peers uma mensagem com `(ts, remetente)` maior, ou o `DONE` daquele peer. Como os canais são FIFO, nenhuma mensagem com timestamp menor pode chegar depois. Assim, todas as réplicas aplicam os comandos na mesma sequência.
-
-O modo `fifo` aplica cada ordem assim que ela é entregue na ordem FIFO do remetente, sem ordem total. Ele serve de contraprova.
-
-### Verificação da consistência
-
-Cada peer envia ao `ComparisonServer`, via gRPC (`PeerLog`):
-- a sequência de comandos aplicados;
-- a lista de negócios fechados;
-- o número de ordens que restaram no livro;
-- um **hash SHA-256** do estado (negócios + livro final).
-
-O servidor informa se as réplicas estão **CONSISTENTES** e, se não estiverem, mostra o primeiro negócio divergente. Resultado obtido com 3 peers, `--drop-rate 0.2 --max-delay-ms 200` e 15 ordens por peer:
-
-| Ordenação | Divergências na ordem global | Negócios por réplica | Estado final |
-| :--- | :--- | :--- | :--- |
-| `fifo` | 45 / 45 | 22, 24, 22 | **Divergente**: cada corretora registra negócios diferentes |
-| `total` | 0 / 45 | 15, 15, 15 | **Consistente**: hash idêntico nas três réplicas |
-
-O custo da ordem total é o tráfego extra de `TS_ACK`: são O(N²) mensagens por ordem enviada. Além disso, uma ordem só é aplicada depois de ouvir todos os peers.
+Os comandos vêm de **remetentes diferentes**, então a ordem FIFO da Parte 1b não basta. É preciso um **mecanismo de coordenação que imponha a mesma ordem global a todas as réplicas**.
 
 ---
 
-## 5. Como Executar
+## 2. Arquitetura
+
+```text
+                  ┌───────────────────────── plano de controle (gRPC) ─────────────────────────┐
+                  │                                                                            │
+          GroupManager  ◀── Register / ListPeers ──  Peer (corretora)  ── SubmitLog ──▶  ComparisonServer
+                                                         │       ▲      ◀── StartRound ──   (dispara rodadas,
+                                                         │       │                           verifica réplicas)
+   ┌──────────────────────────── dentro de cada peer ─────┼───────┼──────────────────────────┐
+   │  Aplicação        orderbook.py      OrderBook.apply(cmd) – réplica do livro de ofertas   │
+   │                                           ▲  comandos na ordem decidida                  │
+   │  Coordenação      ordering.py       FifoOrder | LamportTotalOrder   ◀── Parte 3          │
+   │                                           ▲  pacotes entregues em ordem FIFO             │
+   │  Transporte       peerCommunicatorUDP.py   UDP + seq + ACK + retransmissão + hold-back   │
+   └──────────────────────────────────────────────────────────────────────────────────────────┘
+                                         ▲  multicast UDP entre todos os peers  ▼
+```
+
+| Arquivo | Papel |
+| :--- | :--- |
+| `GroupMngr.py` | Serviço de membros (gRPC): registro, remoção e listagem de peers. |
+| `peerCommunicatorUDP.py` | Processo peer: servidor gRPC de controle, transporte UDP confiável/FIFO e integração com a camada de ordenação e a aplicação. |
+| `ordering.py` | **Parte 3.** Estratégias de ordenação (padrão *Strategy*). Não usa sockets. |
+| `orderbook.py` | Aplicação: motor de casamento determinístico, hash do estado e invariantes. |
+| `comparisonServer.py` | Coordena as rodadas e verifica perdas, ordem FIFO, ordem global, consistência das réplicas e custo. Modo interativo ou em lote. |
+| `test_total_order.py` | **Parte 3.** Verificação da ordem total com rede simulada. |
+| `test_orderbook.py` | Mostra que comandos em ordens diferentes produzem negócios diferentes. |
+| `experimento.py` | **Parte 3.** Sobe o sistema completo em vários cenários e gera `resultados/`. |
+| `demo_local.sh` | Sobe GroupManager + N peers localmente (para a demonstração). |
+
+As camadas são independentes. O transporte não sabe o que é ordem total, e a coordenação não sabe o que é socket nem livro de ofertas. Assim, a estratégia de ordenação é escolhida **por rodada** (`StartRequest.ordering`), e a Parte 4 só precisa registrar mais uma estratégia em `ordering.STRATEGIES`.
+
+---
+
+## 3. O mecanismo de coordenação: multicast totalmente ordenado (Lamport)
+
+Baseado no exemplo *Totally ordered multicasting* do Cap. 5 (Coordenação, relógios lógicos) de van Steen & Tanenbaum. Um primeiro protótipo dessa ordenação foi embutido no peer durante a Parte 2, para demonstrar a aplicação. Na Parte 3 ele virou um mecanismo de coordenação próprio, isolado da rede, documentado e verificado.
+
+**Hipótese:** os canais entre cada par de processos são **confiáveis e FIFO**. É exatamente o que a camada de transporte da Parte 1b garante sobre UDP, com números de sequência, ACK, retransmissão e *hold-back buffer*.
+
+**Algoritmo** (`LamportTotalOrder` em `ordering.py`):
+
+1. **Relógio de Lamport.** Antes de enviar qualquer pacote do fluxo (`DATA`, `TS_ACK`, `DONE`), o processo faz `clock += 1` e carimba o pacote com `ts = clock`. Ao receber um pacote (na entrega FIFO), faz `clock = max(clock, ts) + 1`.
+2. **Fila de espera.** Cada `DATA` recebido (inclusive o próprio, que volta pelo multicast) entra numa fila de prioridade ordenada por **`(ts, remetente)`**. O desempate pelo identificador do remetente torna a ordem **total**.
+3. **Confirmação.** Ao receber um `DATA` de outro processo, o receptor faz multicast de um `TS_ACK` carimbado com seu relógio, que é necessariamente maior que o `ts` da mensagem. O `TS_ACK` viaja no mesmo fluxo confiável/FIFO.
+4. **Entrega estável.** A cabeça da fila `(ts, s)` só é aplicada ao livro quando, para **todo** outro processo `q`:
+   - já chegou de `q` alguma mensagem com `(ts_q, q) > (ts, s)`, **ou**
+   - `q` já encerrou a rodada (`DONE`).
+
+**Por que todas as réplicas aplicam na mesma ordem:** o relógio de `q` só cresce e o canal de `q` é FIFO. Depois que chegou de `q` algo com carimbo maior que `(ts, s)`, nada que `q` venha a enviar poderá ter carimbo menor. Logo, quando a condição vale para todos, nenhuma mensagem ainda não recebida pode ficar à frente da cabeça. Todas as réplicas aplicam as mensagens exatamente em ordem crescente de `(ts, remetente)`, que é a mesma ordem em todos os processos. A ordem resultante também respeita a **causalidade**: se `m1 → m2`, então `ts(m1) < ts(m2)`.
+
+**Diferença em relação ao livro.** No livro, cada mensagem precisa do ACK *dela* vindo de cada processo. Aqui, qualquer mensagem posterior de `q` conta como confirmação (`DATA`, `TS_ACK` ou `DONE`), porque carrega carimbo maior. A garantia é a mesma, mas a mensagem é liberada mais cedo quando `q` está enviando suas próprias ordens. Pelo mesmo motivo, quem já enviou `DONE` não precisa mais confirmar.
+
+**Limitações** (documentadas e esperadas para este algoritmo):
+
+- **Custo O(N²) por comando.** Cada `DATA` gera `N − 1` multicasts de `TS_ACK`, e cada pacote do fluxo é confirmado por ACK de transporte. Sem perdas, são cerca de `N` (`DATA`) + `N(N−1)` (`TS_ACK`) + `N²` (ACKs) ≈ **2N²** pacotes por comando, contra **2N** sem coordenação.
+- **Latência.** Uma ordem só é aplicada depois de "ouvir" todos os peers. O peer mais lento ou mais distante dita o ritmo.
+- **Sem tolerância a falhas de processo.** Se um peer para de responder, a cabeça da fila nunca fica estável e o sistema bloqueia. O grupo é fixado no início da rodada (lista do GroupManager).
+
+Esses custos motivam a Parte 4: um mecanismo mais leve, com menos trocas de mensagens.
+
+### Estratégia de contraprova: `fifo`
+
+`FifoOrder` aplica cada comando assim que ele é entregue na ordem FIFO do seu remetente, sem nenhuma coordenação entre remetentes. Mantém a ordem por remetente, mas não a global, e serve para mostrar que **sem o mecanismo as réplicas divergem**.
+
+---
+
+## 4. Detalhes de implementação
+
+### Camada de ordenação (`ordering.py`)
+
+```python
+class OrderingStrategy:
+    def stamp(self, ptype) -> int                 # timestamp de Lamport do pacote que vou enviar
+    def on_fifo_deliver(self, pkt) -> (prontos, precisa_ts_ack)
+    def finished(self) -> bool                    # todos enviaram DONE e a fila esvaziou
+
+STRATEGIES = {"fifo": FifoOrder, "total": LamportTotalOrder}
+```
+
+`prontos` é a lista de `Delivery(sender, msg_no, ts, cmd, t_send)` que já pode ser aplicada, **na ordem devolvida**. O peer só faz o seguinte:
+
+```python
+ready, need_ack = r["order"].on_fifo_deliver(pkt)    # pkt já em ordem FIFO do remetente
+for d in ready:
+    r["book"].apply(d.cmd)                           # aplica à réplica
+if need_ack:
+    multicast("TS_ACK")                              # também com seq, ACK e retransmissão
+```
+
+### Pacotes UDP (JSON)
+
+| Tipo | Fluxo confiável/FIFO? | Uso |
+| :--- | :--- | :--- |
+| `READY` / `READY_ACK` | não (reenviado até completar) | Handshake do início da rodada |
+| `DATA` | sim (`seq`, `ts`) | Comando do livro (`cmd`) + `t_send` para medir latência |
+| `TS_ACK` | sim (`seq`, `ts`) | Confirmação da ordem total (Parte 3) |
+| `DONE` | sim (`seq`, `ts`) | Fim das ordens do remetente; último do fluxo |
+| `ACK` | não | Confirmação de transporte de um `seq` |
+
+### Métricas enviadas ao `ComparisonServer` (`PeerLog` em `mpcomm.proto`)
+
+- **Consistência:** sequência aplicada `(remetente, nº)`, negócios fechados, hash SHA-256 do estado e `book_ok` (invariantes do livro).
+- **Custo:** `packets_sent` por tipo (com retransmissões), latência envio → aplicação (média, p95, máx.), espera na fila após a entrega FIFO (`hold_avg_ms`) e duração da rodada.
+
+### Verificações do `ComparisonServer` em cada rodada
+
+1. Perdas, duplicatas e violações FIFO (camada de transporte).
+2. **Sequência aplicada idêntica** em todas as réplicas (ordem total), além do número de posições divergentes.
+3. **Hash do estado idêntico** (negócios + livro final). Se houver divergência, mostra o primeiro negócio diferente.
+4. **Invariantes do livro** em cada réplica: nenhuma ordem com quantidade ≤ 0, livro não cruzado (melhor compra < melhor venda) e negócios com quantidade e preço positivos.
+5. **Custo da coordenação:** pacotes por comando, `TS_ACK` por comando, latências e espera na fila.
+
+### Simulação de rede
+
+- `--drop-rate p`: descarta cada datagrama com probabilidade `p`, inclusive ACKs e `TS_ACK`.
+- `--max-delay-ms d`: atraso aleatório de 0 a `d` ms por datagrama, o que provoca reordenação.
+- `--extra-delay-ms x` (**novo**): latência **fixa** somada a tudo que o peer envia aos outros. Emula um peer hospedado **em outra região**, a situação de escalabilidade geográfica que motivou o MPComm.
+
+---
+
+## 5. Verificação da eficácia
+
+### 5.1 Simulação (`test_total_order.py`)
+
+A camada de ordenação é testada com uma **rede em memória** que tem as mesmas garantias do transporte: canais confiáveis e FIFO, mas com atrasos arbitrários. A cada passo, uma semente aleatória escolhe se um processo envia ou se algum canal entrega. Cada semente é uma intercalação diferente de eventos.
+
+| Teste | O que verifica | Intercalações |
+| :--- | :--- | :--- |
+| `test_mesma_sequencia_em_todas_as_replicas` | Todas as réplicas aplicam **todos** os comandos, na **mesma sequência**, e terminam com o mesmo hash (3, 4 e 5 processos). | 300 |
+| `test_ordem_e_crescente_em_timestamp_e_remetente` | A sequência é exatamente a ordem crescente de `(ts, remetente)`. | 300 |
+| `test_respeita_fifo_e_causalidade` | Se um processo já tinha recebido `m1` quando enviou `m2`, `m1` é aplicado antes de `m2`. | 300 |
+| `test_quantidades_desiguais_e_peer_sem_mensagens` | Vivacidade com peers que enviam 0, 1, 3 e 10 ordens. | 100 |
+| `test_fifo_respeita_remetente_mas_diverge` | Contraprova: com `fifo`, a ordem por remetente se mantém, mas as réplicas divergem em mais de 90% das intercalações. | 200 |
+| `test_ordem_total_custa_o_n_ao_quadrado` | Custo extra por comando ≤ N(N−1) e crescimento superlinear com N. | 60 |
+
+Para conferir que os testes realmente detectam erros, a condição de estabilidade foi quebrada de propósito. **"Entregar sem esperar"** fez 856 subtestes falharem, e **"ignorar o `DONE`"** fez 693 falharem.
+
+```bash
+python3 -m unittest test_total_order test_orderbook -v
+```
+
+### 5.2 Experimento com o sistema distribuído real (`experimento.py`)
+
+O script sobe GroupManager, N peers e ComparisonServer como processos separados que se comunicam por gRPC e UDP. Em cada cenário, alterna rodadas `fifo` e `total`. O resultado abaixo veio de `python3 experimento.py --reps 5 --msgs 20`, com 5 repetições por estratégia e 20 ordens por peer:
+
+| Cenário | Ordenação | Réplicas consistentes | Divergências na ordem global | Pacotes / comando | TS_ACK / comando | Latência média | Latência p95 | Espera na fila |
+|---|---|---|---|---|---|---|---|---|
+| LAN sem falhas (3 peers) | `fifo` | 5/5 | 0,4 / 60 | 6,6 | 0 | 0,2 ms | 0,4 ms | 0 ms |
+| LAN sem falhas (3 peers) | `total` | 5/5 | **0** / 60 | 17,0 | 5,2 | 0,4 ms | 0,6 ms | 0,2 ms |
+| 10% perda, atraso ≤ 100 ms (3 peers) | `fifo` | **0/5** | 55,0 / 60 | 7,7 | 0 | 142 ms | 461 ms | 0 ms |
+| 10% perda, atraso ≤ 100 ms (3 peers) | `total` | **5/5** | **0** / 60 | 17,3 | 5,1 | 315 ms | 598 ms | 120 ms |
+| 20% perda, atraso ≤ 200 ms (5 peers) | `fifo` | **0/5** | 99,2 / 100 | 17,9 | 0 | 322 ms | 950 ms | 0 ms |
+| 20% perda, atraso ≤ 200 ms (5 peers) | `total` | **5/5** | **0** / 100 | 50,4 | 18,0 | 679 ms | 1167 ms | 239 ms |
+| 2 regiões: 2 de 4 peers com +150 ms | `fifo` | **0/5** | 78,0 / 80 | 10,8 | 0 | 120 ms | 425 ms | 0 ms |
+| 2 regiões: 2 de 4 peers com +150 ms | `total` | **5/5** | **0** / 80 | 31,8 | 10,8 | 348 ms | 677 ms | 165 ms |
+
+Em todas as rodadas: **zero perdas e zero violações FIFO**, e os invariantes do livro foram respeitados em todas as réplicas.
+
+**Análise**
+
+- **Eficácia.** Com o mecanismo de ordem total, as réplicas ficaram consistentes em **20 de 20** rodadas, com **zero** divergências na ordem global, mesmo com 20% de perda e com peers em "outra região". Sem coordenação (`fifo`), as réplicas divergiram em **todas** as 15 rodadas com perda ou latência.
+- **A lição do MPComm original reaparece.** Na LAN sem falhas, até o `fifo` costuma terminar consistente: a rede local quase não reordena, e as raras inversões (0,4 por rodada) envolveram ordens que comutam. Basta espalhar os peers geograficamente (+150 ms) para quase toda a ordem global divergir. O sistema "funciona no laboratório", mas não escala geograficamente sem coordenação.
+- **Custo.** O número de pacotes por comando bate com a análise teórica de ≈ 2N²: 17 para N = 3 (teórico 18), 31,8 para N = 4 (teórico 32) e 50,4 para N = 5 (teórico 50). Sem coordenação, são cerca de 2N. A latência média **dobra ou triplica**, porque cada comando espera na fila até ouvir o peer mais lento (120–240 ms de espera, além do tempo de entrega FIFO).
+
+Esses números são a **linha de base** com que o mecanismo mais leve da Parte 4 será comparado. Os dados brutos estão em `resultados/resultados.csv` e `resultados/resultados.md`.
+
+---
+
+## 6. Como executar
 
 ### Pré-requisitos
 
@@ -136,34 +216,46 @@ pip install -r requirements.txt
 python3 -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. mpcomm.proto
 ```
 
-### Execução (local ou em máquinas diferentes)
+### Demonstração local (vários peers na mesma máquina)
 
-1. **Inicie o GroupManager:**
 ```bash
+# Terminal 1: GroupManager + 4 peers, 10% de perda, até 100 ms de atraso, 2 peers "remotos" (+150 ms)
+bash demo_local.sh 4 0.1 100 150
+
+# Terminal 2
+python3 comparisonServer.py
+#   20 fifo    -> "Replicas DIVERGENTES" e primeiro negócio diferente
+#   20 total   -> "Sequencia aplicada identica: SIM" e "Replicas CONSISTENTES"
+#   0          -> encerra peers e GroupManager
+```
+
+O que cada réplica aplicou aparece em `peerN.log`, e o estado final de cada uma em `logfileN.log`.
+
+### Em máquinas diferentes (ex.: nuvem, duas regiões)
+
+```bash
+# Máquina dos servidores (IP fixo)
 python3 GroupMngr.py --port 5680
-```
-
-2. **Inicie os peers** (em máquinas distintas usando as portas padrão, ou na mesma máquina usando portas diferentes):
-```bash
-# Exemplo em máquinas separadas (substitua IP_SERVIDOR pelo IP do GroupManager/ComparisonServer)
-python3 peerCommunicatorUDP.py --gm-addr IP_SERVIDOR:5680 --cs-addr IP_SERVIDOR:5678
-
-# Exemplo com simulação de perda (20%) e atraso variável (até 200 ms)
-python3 peerCommunicatorUDP.py --gm-addr IP_SERVIDOR:5680 --cs-addr IP_SERVIDOR:5678 --drop-rate 0.2 --max-delay-ms 200
-```
-
-Para testar múltiplos peers na mesma máquina, informe portas distintas em cada terminal:
-```bash
-python3 peerCommunicatorUDP.py --rpc-port 5700 --udp-port 6789 --drop-rate 0.2 --max-delay-ms 200
-python3 peerCommunicatorUDP.py --rpc-port 5701 --udp-port 6790 --drop-rate 0.2 --max-delay-ms 200
-python3 peerCommunicatorUDP.py --rpc-port 5702 --udp-port 6791 --drop-rate 0.2 --max-delay-ms 200
-```
-
-3. **Inicie o ComparisonServer:**
-```bash
 python3 comparisonServer.py --port 5678 --gm-addr IP_SERVIDOR:5680
+
+# Cada máquina peer (portas padrão: gRPC 5679, UDP 6789 — liberar no firewall)
+python3 peerCommunicatorUDP.py --gm-addr IP_SERVIDOR:5680 --cs-addr IP_SERVIDOR:5678 --host IP_PUBLICO_DO_PEER
 ```
 
-Digite o número de ordens por peer para executar uma rodada. Para escolher a ordenação, acrescente o modo: `20` ou `20 total` usam ordem total e `20 fifo` usa só FIFO. O padrão pode ser alterado com `--ordering`. O relatório mostra perdas, duplicatas, ordenação FIFO, ordem global e a consistência das réplicas do livro de ofertas. Digite `0` para encerrar os peers e o `GroupManager`.
+`--host` define o IP anunciado ao GroupManager. Se ele for omitido, o peer usa o IP da interface que alcança o GroupManager.
 
-Os peers aceitam `--seed N` para gerar ordens reproduzíveis. Os testes do livro de ofertas rodam com `python3 -m unittest test_orderbook -v`.
+### Testes e experimento
+
+```bash
+python3 -m unittest test_total_order test_orderbook -v   # ~3 s
+python3 experimento.py --reps 5 --msgs 20                # ~1,5 min; gera resultados/
+```
+
+### Opções úteis
+
+| Programa | Opção | Efeito |
+| :--- | :--- | :--- |
+| peer | `--drop-rate`, `--max-delay-ms`, `--extra-delay-ms` | Simulação de perda, atraso variável e latência fixa (região remota) |
+| peer | `--seed N` | Ordens reproduzíveis |
+| peer / servidor | `--ordering {fifo,total}` | Estratégia padrão quando a rodada não especifica |
+| servidor | `--rounds "20 fifo,20 total" --wait-peers 3 --json saida.json` | Modo lote, sem interação; encerra o sistema ao final |

@@ -1,0 +1,21 @@
+name: testes
+
+on: [push, pull_request]
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: MPComm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. mpcomm.proto
+      - name: Testes de unidade e simulacao da ordem total
+        run: python -m unittest test_total_order test_orderbook -v
+      - name: Experimento curto com o sistema distribuido real
+        run: python experimento.py --reps 1 --msgs 10 --cenarios lan,regioes
