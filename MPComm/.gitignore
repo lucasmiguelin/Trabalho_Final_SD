@@ -6,3 +6,4 @@ mpcomm_pb2.py
 mpcomm_pb2_grpc.py
 
 .pytest_cache/
+resultados/*.json

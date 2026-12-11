@@ -1,0 +1,9 @@
+cenario,descricao,peers,ordenacao,rodadas,replicas_consistentes,divergencias_ordem_global,comandos_por_rodada,perdas_ou_violacoes_fifo,livro_ok,pacotes_por_comando,ts_ack_por_comando,latencia_media_ms,latencia_p95_ms,espera_fila_ms
+lan,LAN sem falhas,3,fifo,5,5/5,0.4,60,0,True,6.6,0.0,0.2,0.4,0.0
+lan,LAN sem falhas,3,total,5,5/5,0.0,60,0,True,17.0,5.2,0.4,0.6,0.2
+perda10,"10% de perda, atraso ate 100 ms",3,fifo,5,0/5,55.0,60,0,True,7.7,0.0,141.7,461.0,0.0
+perda10,"10% de perda, atraso ate 100 ms",3,total,5,5/5,0.0,60,0,True,17.3,5.1,314.8,597.6,120.1
+perda20,"20% de perda, atraso ate 200 ms, 5 peers",5,fifo,5,0/5,99.2,100,0,True,17.9,0.0,322.0,950.4,0.0
+perda20,"20% de perda, atraso ate 200 ms, 5 peers",5,total,5,5/5,0.0,100,0,True,50.4,18.0,679.2,1167.1,239.3
+regioes,2 regioes: 2 de 4 peers com +150 ms,4,fifo,5,0/5,78.0,80,0,True,10.8,0.0,119.6,424.6,0.0
+regioes,2 regioes: 2 de 4 peers com +150 ms,4,total,5,5/5,0.0,80,0,True,31.8,10.8,347.6,676.9,164.5
